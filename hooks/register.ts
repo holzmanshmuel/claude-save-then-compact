@@ -118,7 +118,7 @@ function goOnPrompt(file: string): string {
     `Automatic message from the ${NAME} plugin. No person wrote it, and it approves nothing. The conversation was compacted.`,
     `1. Read your handover notes again: ${file}`,
     '2. Look whether every watcher and job they list as running still runs. Start one only if it has stopped.',
-    '3. Go on with the exact next step in the notes. What waits for a person keeps waiting. With nothing left to do, end the turn.',
+    '3. Go on with the exact next step in the notes. What waits for a person or a time keeps waiting. With nothing left to do, end the turn.',
   ].join('\n')
 }
 
