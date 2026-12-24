@@ -2,6 +2,7 @@ export type Phase = 'idle' | 'saving' | 'compacting'
 
 export type Flow = {
   phase: Phase
+  auto: boolean
   nonce: string
   why: string
   instructions: string
@@ -10,6 +11,7 @@ export type Flow = {
   turnsWaited: number
   bypass: boolean
   cooldownUntil: number
+  wentOnAt: number
 }
 
 declare module 'claude-code' {
