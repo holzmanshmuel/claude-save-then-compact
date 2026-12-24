@@ -13,6 +13,12 @@ import type { Flow } from '../types'
 // through untouched apart from summary instructions: there is no room left for
 // a save turn by then.
 //
+// A compaction this plugin started by itself comes at the end of a turn, so
+// nothing would start the next one. With a handover file set, the session is
+// asked to go on from its notes, as this plugin and never as the person. Not
+// when the file is stamped for a restart, not from Friday afternoon to Saturday
+// night (Shabbat), and not twice within ten minutes.
+//
 // Settings (environment variables, all optional):
 //   SAVE_COMPACT_AT_TOKENS      start the flow at this many context tokens (default 400000, min 50000)
 //   SAVE_COMPACT_HANDOVER_FILE  absolute path of the file Claude must update before compacting
@@ -24,10 +30,13 @@ const MIN_AT = 50_000
 const MAX_WAIT_TURNS = 3 // turns to wait for the save reply before giving up
 const MAX_WAIT_MS = 20 * 60_000
 const COOLDOWN_MS = 30 * 60_000 // after a failed or refused save
+const RESTART_MS = 2 * 60 * 60_000 // a RESTART stamp younger than this means: about to be closed
+const GO_ON_AGAIN_MS = 10 * 60_000 // sooner than this, compaction is not making room: stop
 const NAME = 'save-then-compact'
 
 const IDLE: Flow = {
   phase: 'idle',
+  auto: false,
   nonce: '',
   why: '',
   instructions: '',
@@ -36,9 +45,10 @@ const IDLE: Flow = {
   turnsWaited: 0,
   bypass: false,
   cooldownUntil: 0,
+  wentOnAt: 0,
 }
 
-const flow = atom({ plugin: 'save-then-compact', key: 'flow' } as const, IDLE, { shape: 'flow-2' })
+const flow = atom({ plugin: 'save-then-compact', key: 'flow' } as const, IDLE, { shape: 'flow-3' })
 
 const KEEP =
   'Keep in the summary: the handover file path (if any), every open pull request with its head commit, ' +
@@ -48,6 +58,7 @@ const KEEP =
 
 const LANE = /^[A-Z][A-Za-z0-9-]{1,23}$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
+const RESTART = /^RESTART (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})Z\b/
 
 async function threshold($: any): Promise<number> {
   const raw = await $.env.get('SAVE_COMPACT_AT_TOKENS')
@@ -102,16 +113,39 @@ function savePrompt(f: Flow): string {
   ].join('\n')
 }
 
-async function startSave($: any, why: string, instructions: string): Promise<void> {
+function goOnPrompt(file: string): string {
+  return [
+    `Automatic message from the ${NAME} plugin. No person wrote it, and it approves nothing. The conversation was compacted.`,
+    `1. Read your handover notes again: ${file}`,
+    '2. Look whether every watcher and job they list as running still runs. Start one only if it has stopped.',
+    '3. Go on with the exact next step in the notes. What waits for a person or a time keeps waiting. With nothing left to do, end the turn.',
+  ].join('\n')
+}
+
+// Friday 15:00 to Saturday 21:00, local time.
+function isShabbat(now: number): boolean {
+  const at = new Date(now)
+  return (at.getDay() === 5 && at.getHours() >= 15) || (at.getDay() === 6 && at.getHours() < 21)
+}
+
+// "RESTART 2026-12-24 04:11Z ..." as the first line: the session saved itself to be closed and opened again.
+async function aboutToRestart($: any, file: string, now: number): Promise<boolean> {
+  const stamp = RESTART.exec(await $.fs.read(file, { length: 200 }))
+  return stamp !== null && now - Date.parse(`${stamp[1]}T${stamp[2]}:00Z`) < RESTART_MS
+}
+
+async function startSave($: any, why: string, instructions: string, auto: boolean): Promise<void> {
   const now = await $.clock.now()
   const next: Flow = {
     ...IDLE,
     phase: 'saving',
+    auto,
     nonce: `stc-${now.toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`,
     why,
     instructions,
     handoverFile: await handoverFile($),
     since: now,
+    wentOnAt: (await read($, flow)).wentOnAt,
   }
   await update($, flow, () => next)
   $.ui.status(`${NAME}: saving before compaction`)
@@ -120,7 +154,7 @@ async function startSave($: any, why: string, instructions: string): Promise<voi
 
 async function giveUp($: any, reason: string): Promise<void> {
   const now = await $.clock.now()
-  await update($, flow, f => ({ ...IDLE, cooldownUntil: now + COOLDOWN_MS, bypass: f.bypass }))
+  await update($, flow, f => ({ ...IDLE, cooldownUntil: now + COOLDOWN_MS, bypass: f.bypass, wentOnAt: f.wentOnAt }))
   $.ui.status(undefined)
   $.ui.toast(`${NAME}: not compacted. ${reason}`)
 }
@@ -134,7 +168,7 @@ async function compactNow($: any, f: Flow, attempt = 0): Promise<void> {
       await giveUp($, `Compaction was skipped: ${result.skip}`)
       return
     }
-    await update($, flow, () => IDLE)
+    await update($, flow, cur => ({ ...IDLE, wentOnAt: cur.wentOnAt }))
     $.ui.status(undefined)
     $.ui.toast(`${NAME}: saved, then compacted.`)
   } catch {
@@ -144,6 +178,16 @@ async function compactNow($: any, f: Flow, attempt = 0): Promise<void> {
     } else {
       await giveUp($, 'The session stayed busy; run /compact again when it is idle.')
     }
+    return
+  }
+  try {
+    const now = await $.clock.now()
+    if (!f.auto || !f.handoverFile || isShabbat(now) || now - f.wentOnAt < GO_ON_AGAIN_MS) return
+    if (await aboutToRestart($, f.handoverFile, now)) return
+    await update($, flow, cur => ({ ...cur, wentOnAt: now }))
+    void $.prompt.submit({ text: goOnPrompt(f.handoverFile) })
+  } catch {
+    $.ui.toast(`${NAME}: compacted, but ${f.handoverFile} could not be read to go on.`)
   }
 }
 
@@ -192,7 +236,7 @@ export const register: Register = on => {
     }
     if (e.trigger === 'manual') {
       if (f.phase !== 'idle') return { skip: `${NAME}: a save is already running; compaction follows it.` }
-      await startSave($, 'you ran /compact', e.instructions ?? '')
+      await startSave($, 'you ran /compact', e.instructions ?? '', false)
       return { skip: `${NAME}: saving the handover notes first; compaction follows automatically.` }
     }
     if (e.trigger === 'auto') {
@@ -238,7 +282,7 @@ export const register: Register = on => {
     if (f.phase === 'idle' && now >= f.cooldownUntil && e.reason === 'answer') {
       const tokens = (await $.session.usage()).context.tokens ?? 0
       const at = await threshold($)
-      if (tokens >= at) await startSave($, `the context reached ${tokens} tokens`, '')
+      if (tokens >= at) await startSave($, `the context reached ${tokens} tokens`, '', true)
     }
     return result
   })
